@@ -125,6 +125,15 @@ function buildApi(opts: { dedup?: boolean; throws?: Error } = {}): ApiRecorder {
     async lookupAssetBySha256() {
       return null;
     },
+    // T-040 added two more methods to the interface (`getAudioRendition`
+    // and `postTranscript`). The finalize-upload activity doesn't call
+    // either; throw if anything accidentally does.
+    async getAudioRendition() {
+      throw new Error("getAudioRendition must not be called in finalize-upload tests");
+    },
+    async postTranscript() {
+      throw new Error("postTranscript must not be called in finalize-upload tests");
+    },
   };
 }
 

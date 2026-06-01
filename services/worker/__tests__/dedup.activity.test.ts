@@ -49,6 +49,12 @@ function buildApi(
       if (opts.throws) throw opts.throws;
       return opts.result ?? null;
     },
+    async getAudioRendition() {
+      throw new Error("getAudioRendition must not be called in dedup tests");
+    },
+    async postTranscript() {
+      throw new Error("postTranscript must not be called in dedup tests");
+    },
   };
 }
 

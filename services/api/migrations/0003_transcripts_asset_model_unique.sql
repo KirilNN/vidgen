@@ -1,0 +1,25 @@
+-- vidgen — transcripts idempotency index (T-040).
+--
+-- Architecture references:
+--   - docs/architecture.md §3.2 F2.4 — transcript pipeline.
+--   - docs/architecture.md §5.1     — Postgres metadata only; the API
+--                                     owns transcript metadata writes.
+--   - docs/architecture.md E8       — every word carries
+--                                     `media_id + offset_ms`.
+--
+-- Why a UNIQUE (asset_id, model) index:
+--   `TranscribeAssetWorkflow` is "Idempotent on (asset_id,
+--   model_version)" (ticket T-040). A retry — whether driven by
+--   Temporal's activity retry policy, a child-workflow re-start, or a
+--   REST-triggered re-run (T-043) — MUST collapse onto the existing
+--   transcript row rather than producing a fresh duplicate that
+--   downstream consumers (search index, captions writer) would have to
+--   deduplicate on their own.
+--
+--   `model` is the natural identity here: `runWhisper` returns
+--   `whisper.cpp/<name>` (e.g. `whisper.cpp/ggml-small`); switching
+--   model is intentional and should produce a separate row. The
+--   `version` column is reserved for explicit re-runs (T-043's
+--   `POST /assets/:id/transcript/retry`) and is intentionally NOT in
+--   the index so a retry without changing model still dedups.
+CREATE UNIQUE INDEX "transcripts_asset_model_unique" ON "transcripts" USING btree ("asset_id","model");

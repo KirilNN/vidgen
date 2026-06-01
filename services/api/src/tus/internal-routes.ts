@@ -33,8 +33,13 @@
  *              side of that primitive.
  */
 import type { FastifyInstance } from "fastify";
-import { findAssetBySha256, upsertAsset, type AssetRow } from "../db/assets-repo.js";
-import { upsertRendition, type RenditionRow } from "../db/renditions-repo.js";
+import { findAssetById, findAssetBySha256, upsertAsset, type AssetRow } from "../db/assets-repo.js";
+import {
+  listRenditionsForAsset,
+  upsertRendition,
+  type RenditionRow,
+} from "../db/renditions-repo.js";
+import { upsertTranscript, type UpsertTranscriptInput } from "../db/transcripts-repo.js";
 import { requireInternalToken } from "./auth.js";
 
 const WORKSPACE_ID_RE = /^[A-Za-z0-9_\-.]+$/;
@@ -59,6 +64,21 @@ interface CreateRenditionBody {
   kind?: string;
   uri?: string;
   params_json?: Record<string, unknown>;
+}
+
+interface CreateTranscriptBody {
+  workspace_id?: string;
+  asset_id?: string;
+  language?: string;
+  model?: string;
+  segments?: Array<{
+    start_ms?: number;
+    end_ms?: number;
+    text?: string;
+    confidence?: number | null;
+    speaker?: string | null;
+    words?: Array<{ start_ms?: number; end_ms?: number; text?: string }>;
+  }>;
 }
 
 function assetToWire(row: AssetRow): Record<string, unknown> {
@@ -299,6 +319,244 @@ export function registerInternalAssetRoutes(app: FastifyInstance): void {
         title: "Internal Server Error",
         status: 500,
         detail: "rendition upsert failed",
+        instance: req.url,
+      });
+    }
+  });
+
+  // ---- GET /internal/assets/:assetId/audio-rendition -----------------------
+  //
+  // Read-only lookup used by the worker's `loadAudio` activity (T-040).
+  // The transcribe workflow needs the audio rendition URI (the
+  // 16 kHz mono WAV produced by `extractAudio` in T-032) so whisper
+  // can transcribe it. Returns the matching rendition wire payload
+  // when an audio rendition exists for the asset, 404 otherwise.
+  //
+  // We DON'T expose a generic `/internal/renditions?asset_id=…` so
+  // future kinds (mezzanine, thumb, hls) don't leak through this
+  // narrow channel — every consumer asks for the kind it actually
+  // needs.
+  app.get<{ Params: { assetId: string }; Querystring: { workspace_id?: string } }>(
+    "/internal/assets/:assetId/audio-rendition",
+    { preHandler: [requireInternalToken] },
+    async (req, reply) => {
+      const { assetId } = req.params;
+      const workspace_id = req.query.workspace_id;
+      if (!workspace_id || !WORKSPACE_ID_RE.test(workspace_id)) {
+        return reply.code(400).type("application/problem+json").send({
+          type: "about:blank",
+          title: "Bad Request",
+          status: 400,
+          detail: "workspace_id missing or malformed",
+          instance: req.url,
+        });
+      }
+      if (!assetId || !UUID_RE.test(assetId)) {
+        return reply.code(400).type("application/problem+json").send({
+          type: "about:blank",
+          title: "Bad Request",
+          status: 400,
+          detail: "assetId missing or not a UUID",
+          instance: req.url,
+        });
+      }
+      try {
+        // Confirm the asset exists in this workspace first so a missing
+        // asset returns a clear 404 (rather than the generic "no audio
+        // rendition" 404 below).
+        const asset = await findAssetById(workspace_id, assetId);
+        if (!asset) {
+          return reply.code(404).type("application/problem+json").send({
+            type: "about:blank",
+            title: "Not Found",
+            status: 404,
+            detail: "asset not found in this workspace",
+            instance: req.url,
+          });
+        }
+        const rows = await listRenditionsForAsset(workspace_id, assetId);
+        const audio = rows.find((r) => r.kind === "audio");
+        if (!audio) {
+          return reply.code(404).type("application/problem+json").send({
+            type: "about:blank",
+            title: "Not Found",
+            status: 404,
+            detail: "no audio rendition for this asset",
+            instance: req.url,
+          });
+        }
+        return reply.code(200).send(renditionToWire(audio));
+      } catch (err) {
+        req.log.error(
+          { err: { message: (err as Error).message }, workspace_id, asset_id: assetId },
+          "internal audio rendition lookup failed",
+        );
+        return reply.code(500).type("application/problem+json").send({
+          type: "about:blank",
+          title: "Internal Server Error",
+          status: 500,
+          detail: "audio rendition lookup failed",
+          instance: req.url,
+        });
+      }
+    },
+  );
+
+  // ---- POST /internal/transcripts ------------------------------------------
+  //
+  // Worker → API write for `TranscribeAssetWorkflow` (T-040). The
+  // body is the flattened wire form of a `runWhisper` result: header
+  // fields (workspace_id, asset_id, language, model) plus a nested
+  // `segments[]` array each carrying its own `words[]`.
+  //
+  // Idempotent on `(asset_id, model)` via the unique index installed
+  // by migration 0003 — a retry returns the existing transcript row
+  // without re-inserting segments/words; the response body's
+  // `deduped: true` lets the workflow distinguish "I created this"
+  // from "this already existed".
+  app.post("/internal/transcripts", { preHandler: [requireInternalToken] }, async (req, reply) => {
+    const body = (req.body ?? {}) as CreateTranscriptBody;
+    const workspace_id = body.workspace_id;
+    if (!workspace_id || !WORKSPACE_ID_RE.test(workspace_id)) {
+      return reply.code(400).type("application/problem+json").send({
+        type: "about:blank",
+        title: "Bad Request",
+        status: 400,
+        detail: "workspace_id missing or malformed",
+        instance: req.url,
+      });
+    }
+    if (!body.asset_id || !UUID_RE.test(body.asset_id)) {
+      return reply.code(400).type("application/problem+json").send({
+        type: "about:blank",
+        title: "Bad Request",
+        status: 400,
+        detail: "asset_id missing or not a UUID",
+        instance: req.url,
+      });
+    }
+    if (!body.language || typeof body.language !== "string") {
+      return reply.code(400).type("application/problem+json").send({
+        type: "about:blank",
+        title: "Bad Request",
+        status: 400,
+        detail: "language missing",
+        instance: req.url,
+      });
+    }
+    if (!body.model || typeof body.model !== "string") {
+      return reply.code(400).type("application/problem+json").send({
+        type: "about:blank",
+        title: "Bad Request",
+        status: 400,
+        detail: "model missing",
+        instance: req.url,
+      });
+    }
+    if (!Array.isArray(body.segments)) {
+      return reply.code(400).type("application/problem+json").send({
+        type: "about:blank",
+        title: "Bad Request",
+        status: 400,
+        detail: "segments must be an array",
+        instance: req.url,
+      });
+    }
+
+    // Normalize segment shapes — we'd rather reject malformed input
+    // here than fail with a Drizzle constraint error deep in the
+    // transaction. Every field is required (no defaults) because a
+    // misbehaving worker is a programming bug, not a user error.
+    const segments: UpsertTranscriptInput["segments"] = [];
+    for (let i = 0; i < body.segments.length; i++) {
+      const s = body.segments[i] as NonNullable<CreateTranscriptBody["segments"]>[number];
+      if (
+        !s ||
+        typeof s.start_ms !== "number" ||
+        typeof s.end_ms !== "number" ||
+        typeof s.text !== "string" ||
+        s.start_ms < 0 ||
+        s.end_ms < s.start_ms
+      ) {
+        return reply
+          .code(400)
+          .type("application/problem+json")
+          .send({
+            type: "about:blank",
+            title: "Bad Request",
+            status: 400,
+            detail: `segments[${i}] is malformed (start_ms/end_ms/text required, end_ms >= start_ms)`,
+            instance: req.url,
+          });
+      }
+      const words: UpsertTranscriptInput["segments"][number]["words"] = [];
+      const wordsRaw = Array.isArray(s.words) ? s.words : [];
+      for (let j = 0; j < wordsRaw.length; j++) {
+        const w = wordsRaw[j]!;
+        if (
+          typeof w.start_ms !== "number" ||
+          typeof w.end_ms !== "number" ||
+          typeof w.text !== "string" ||
+          w.start_ms < 0 ||
+          w.end_ms < w.start_ms
+        ) {
+          return reply
+            .code(400)
+            .type("application/problem+json")
+            .send({
+              type: "about:blank",
+              title: "Bad Request",
+              status: 400,
+              detail: `segments[${i}].words[${j}] is malformed`,
+              instance: req.url,
+            });
+        }
+        words.push({ startMs: w.start_ms, endMs: w.end_ms, text: w.text });
+      }
+      segments.push({
+        startMs: s.start_ms,
+        endMs: s.end_ms,
+        text: s.text,
+        confidence: typeof s.confidence === "number" ? s.confidence : null,
+        speaker: typeof s.speaker === "string" ? s.speaker : null,
+        words,
+      });
+    }
+
+    try {
+      const { row, deduped, wordCount } = await upsertTranscript({
+        workspaceId: workspace_id,
+        assetId: body.asset_id,
+        language: body.language,
+        model: body.model,
+        segments,
+      });
+      return reply.code(deduped ? 200 : 201).send({
+        transcript_id: row.transcriptId,
+        asset_id: row.assetId,
+        workspace_id: row.workspaceId,
+        language: row.language,
+        model: row.model,
+        version: row.version,
+        word_count: wordCount,
+        deduped,
+        created_at: row.createdAt.toISOString(),
+      });
+    } catch (err) {
+      req.log.error(
+        {
+          err: { message: (err as Error).message },
+          workspace_id,
+          asset_id: body.asset_id,
+          model: body.model,
+        },
+        "internal transcript upsert failed",
+      );
+      return reply.code(500).type("application/problem+json").send({
+        type: "about:blank",
+        title: "Internal Server Error",
+        status: 500,
+        detail: "transcript upsert failed",
         instance: req.url,
       });
     }

@@ -11,13 +11,19 @@
  *
  *   - `finalizeUpload`         — copy chunk → media-raw, hash, upsert.
  *   - `createRendition`        — POST /internal/renditions.
- *   - `enqueueTranscription`   — placeholder until T-040.
+ *   - `enqueueTranscription`   — starts TranscribeAssetWorkflow (T-040).
  *   - `publishAssetIngested`   — emit `asset.ingested` on the bus.
  *
  * T-033 adds:
  *   - `lookupExistingAsset`    — GET /internal/assets/by-sha256, the
  *                                read side of the content-addressed
  *                                dedup primitive.
+ *
+ * T-040 adds the activities `TranscribeAssetWorkflow` calls:
+ *   - `loadAudio`              — GET /internal/assets/:id/audio-rendition.
+ *   - `persistTranscript`      — POST /internal/transcripts (idempotent
+ *                                on `(asset_id, model)`).
+ *   - `publishAssetTranscribed` — emit `asset.transcribed` on the bus.
  *
  * The cross-queue ffmpeg activities (`probeMedia`,
  * `transcodeMezzanine`, `extractAudio`) live in the media pool — the
@@ -32,8 +38,10 @@
 export { finalizeUpload } from "./finalize-upload.js";
 export { createRendition } from "./create-rendition.js";
 export { enqueueTranscription } from "./enqueue-transcription.js";
-export { publishAssetIngested } from "./publish-event.js";
+export { publishAssetIngested, publishAssetTranscribed } from "./publish-event.js";
 export { lookupExistingAsset } from "./dedup.js";
+export { loadAudio } from "./load-audio.js";
+export { persistTranscript } from "./persist-transcript.js";
 
 /**
  * Heartbeat activity that returns a structured pong. Exists so the

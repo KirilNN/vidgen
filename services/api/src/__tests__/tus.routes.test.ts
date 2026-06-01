@@ -61,17 +61,38 @@ interface FakeRendition {
   paramsJson: Record<string, unknown>;
   createdAt: Date;
 }
+interface FakeTranscriptSegment {
+  segmentId: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+  confidence: number | null;
+  speaker: string | null;
+  words: { startMs: number; endMs: number; text: string }[];
+}
+interface FakeTranscript {
+  transcriptId: string;
+  workspaceId: string;
+  assetId: string;
+  language: string;
+  model: string;
+  version: number;
+  segments: FakeTranscriptSegment[];
+  createdAt: Date;
+}
 
 const store = {
   users: new Map<string, FakeUser>(),
   members: [] as FakeMembership[],
   assets: [] as FakeAsset[],
   renditions: [] as FakeRendition[],
+  transcripts: [] as FakeTranscript[],
   reset(): void {
     this.users.clear();
     this.members.length = 0;
     this.assets.length = 0;
     this.renditions.length = 0;
+    this.transcripts.length = 0;
   },
 };
 
@@ -142,7 +163,8 @@ vi.mock("../db/assets-repo.ts", () => ({
     store.assets.push(row);
     return { row, deduped: false };
   },
-  findAssetById: async () => null,
+  findAssetById: async (workspaceId: string, assetId: string) =>
+    store.assets.find((a) => a.workspaceId === workspaceId && a.assetId === assetId) ?? null,
   findAssetBySha256: async (workspaceId: string, sha256: string) =>
     store.assets.find((a) => a.workspaceId === workspaceId && a.sha256 === sha256) ?? null,
   updateAssetDuration: async () => {},
@@ -178,7 +200,83 @@ vi.mock("../db/renditions-repo.ts", () => ({
     store.renditions.push(row);
     return row;
   },
-  listRenditionsForAsset: async () => [],
+  listRenditionsForAsset: async (workspaceId: string, assetId: string) =>
+    store.renditions.filter((r) => r.workspaceId === workspaceId && r.assetId === assetId),
+}));
+
+vi.mock("../db/transcripts-repo.ts", () => ({
+  upsertTranscript: async (input: {
+    workspaceId: string;
+    assetId: string;
+    language: string;
+    model: string;
+    segments: Array<{
+      startMs: number;
+      endMs: number;
+      text: string;
+      confidence: number | null;
+      speaker?: string | null;
+      words: Array<{ startMs: number; endMs: number; text: string }>;
+    }>;
+  }) => {
+    const existing = store.transcripts.find(
+      (t) =>
+        t.workspaceId === input.workspaceId &&
+        t.assetId === input.assetId &&
+        t.model === input.model,
+    );
+    if (existing) {
+      const wordCount = existing.segments.reduce((acc, s) => acc + s.words.length, 0);
+      return {
+        row: {
+          transcriptId: existing.transcriptId,
+          workspaceId: existing.workspaceId,
+          assetId: existing.assetId,
+          language: existing.language,
+          model: existing.model,
+          version: existing.version,
+          createdAt: existing.createdAt,
+        },
+        deduped: true,
+        wordCount,
+      };
+    }
+    const segs: FakeTranscriptSegment[] = input.segments.map((s, i) => ({
+      segmentId: `seg-${i + 1}`,
+      startMs: s.startMs,
+      endMs: s.endMs,
+      text: s.text,
+      confidence: s.confidence === null ? null : Math.round(s.confidence * 100),
+      speaker: s.speaker ?? null,
+      words: s.words.map((w) => ({ startMs: w.startMs, endMs: w.endMs, text: w.text })),
+    }));
+    const row: FakeTranscript = {
+      transcriptId: `tr-${store.transcripts.length + 1}`,
+      workspaceId: input.workspaceId,
+      assetId: input.assetId,
+      language: input.language,
+      model: input.model,
+      version: 1,
+      segments: segs,
+      createdAt: new Date("2024-02-02T02:02:02Z"),
+    };
+    store.transcripts.push(row);
+    const wordCount = segs.reduce((acc, s) => acc + s.words.length, 0);
+    return {
+      row: {
+        transcriptId: row.transcriptId,
+        workspaceId: row.workspaceId,
+        assetId: row.assetId,
+        language: row.language,
+        model: row.model,
+        version: row.version,
+        createdAt: row.createdAt,
+      },
+      deduped: false,
+      wordCount,
+    };
+  },
+  findTranscriptById: async () => null,
 }));
 
 // Workflow starter — capture the calls.
@@ -606,5 +704,277 @@ describe("GET /internal/assets/by-sha256 (T-033)", () => {
     });
     expect(res.statusCode).toBe(200);
     expect((res.json() as { duration_ms: number | null }).duration_ms).toBeNull();
+  });
+});
+
+// T-040 — GET /internal/assets/:assetId/audio-rendition is the
+// read-side lookup the TranscribeAssetWorkflow's loadAudio activity
+// uses to fetch the 16 kHz mono WAV URI for whisper. It returns 404
+// for either a missing asset or an asset with no audio rendition,
+// so the workflow surfaces a clear failure either way.
+describe("GET /internal/assets/:assetId/audio-rendition (T-040)", () => {
+  const ASSET_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const HEADERS = { "x-vidgen-internal-token": INTERNAL_TOKEN } as const;
+
+  function seedAssetAndAudio(): void {
+    store.assets.push({
+      assetId: ASSET_ID,
+      workspaceId: VALID_WS,
+      sourceUri: "s3://media-raw/ws-acme/dddd/source.mp4",
+      sha256: "d".repeat(64),
+      mime: "video/mp4",
+      durationMs: 30_000,
+      createdBy: ALICE_ID,
+      capturedVia: "tus",
+      tierAtUpload: "free",
+      createdAt: new Date("2024-03-03T03:03:03Z"),
+    });
+    store.renditions.push({
+      renditionId: "r-audio",
+      workspaceId: VALID_WS,
+      assetId: ASSET_ID,
+      kind: "audio",
+      uri: "s3://media-derived/ws-acme/dddd/audio.wav",
+      paramsJson: { sample_rate: 16000, channels: 1 },
+      createdAt: new Date("2024-03-03T03:03:04Z"),
+    });
+  }
+
+  it("401 without the internal token", async () => {
+    seedAssetAndAudio();
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/${ASSET_ID}/audio-rendition?workspace_id=${VALID_WS}`,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("400 when workspace_id is missing", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/${ASSET_ID}/audio-rendition`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("400 when assetId is not a UUID", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/not-a-uuid/audio-rendition?workspace_id=${VALID_WS}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("404 when the asset does not exist in the workspace", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/${ASSET_ID}/audio-rendition?workspace_id=${VALID_WS}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it("404 when the asset has no audio rendition", async () => {
+    // Asset exists but only has a mezzanine — not an audio rendition.
+    store.assets.push({
+      assetId: ASSET_ID,
+      workspaceId: VALID_WS,
+      sourceUri: "s3://media-raw/ws-acme/dddd/source.mp4",
+      sha256: "d".repeat(64),
+      mime: "video/mp4",
+      durationMs: 30_000,
+      createdBy: ALICE_ID,
+      capturedVia: "tus",
+      tierAtUpload: "free",
+      createdAt: new Date("2024-03-03T03:03:03Z"),
+    });
+    store.renditions.push({
+      renditionId: "r-mezz",
+      workspaceId: VALID_WS,
+      assetId: ASSET_ID,
+      kind: "mezzanine",
+      uri: "s3://media-derived/ws-acme/dddd/mezz.mp4",
+      paramsJson: {},
+      createdAt: new Date(),
+    });
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/${ASSET_ID}/audio-rendition?workspace_id=${VALID_WS}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it("200 with the audio rendition wire payload when present", async () => {
+    seedAssetAndAudio();
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/${ASSET_ID}/audio-rendition?workspace_id=${VALID_WS}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      rendition_id: string;
+      asset_id: string;
+      workspace_id: string;
+      kind: string;
+      uri: string;
+      params_json: Record<string, unknown>;
+    };
+    expect(body.rendition_id).toBe("r-audio");
+    expect(body.asset_id).toBe(ASSET_ID);
+    expect(body.workspace_id).toBe(VALID_WS);
+    expect(body.kind).toBe("audio");
+    expect(body.uri).toBe("s3://media-derived/ws-acme/dddd/audio.wav");
+    expect(body.params_json).toEqual({ sample_rate: 16000, channels: 1 });
+  });
+});
+
+// T-040 — POST /internal/transcripts is the write side of the
+// transcript pipeline. Idempotent on (asset_id, model): a second
+// call with the same model returns the existing transcript with
+// `deduped: true` and HTTP 200, while a fresh call returns
+// `deduped: false` and HTTP 201.
+describe("POST /internal/transcripts (T-040)", () => {
+  const ASSET_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const HEADERS = { "x-vidgen-internal-token": INTERNAL_TOKEN } as const;
+
+  function validBody() {
+    return {
+      workspace_id: VALID_WS,
+      asset_id: ASSET_ID,
+      language: "en",
+      model: "whisper.cpp/ggml-small",
+      segments: [
+        {
+          start_ms: 0,
+          end_ms: 1000,
+          text: "Hello world.",
+          confidence: 0.87,
+          words: [
+            { start_ms: 0, end_ms: 500, text: "Hello" },
+            { start_ms: 500, end_ms: 1000, text: "world." },
+          ],
+        },
+        {
+          start_ms: 1000,
+          end_ms: 2000,
+          text: "Goodbye.",
+          confidence: null,
+          words: [{ start_ms: 1000, end_ms: 2000, text: "Goodbye." }],
+        },
+      ],
+    };
+  }
+
+  it("401 without the internal token", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/internal/transcripts",
+      payload: validBody(),
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("400 when workspace_id is missing", async () => {
+    const body = validBody();
+    delete (body as Record<string, unknown>).workspace_id;
+    const res = await app.inject({
+      method: "POST",
+      url: "/internal/transcripts",
+      headers: HEADERS,
+      payload: body,
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("400 when asset_id is not a UUID", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/internal/transcripts",
+      headers: HEADERS,
+      payload: { ...validBody(), asset_id: "not-a-uuid" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("400 when language or model is missing", async () => {
+    for (const field of ["language", "model"] as const) {
+      const body = validBody();
+      delete (body as Record<string, unknown>)[field];
+      const res = await app.inject({
+        method: "POST",
+        url: "/internal/transcripts",
+        headers: HEADERS,
+        payload: body,
+      });
+      expect(res.statusCode).toBe(400);
+    }
+  });
+
+  it("400 when a segment has end_ms < start_ms", async () => {
+    const body = validBody();
+    body.segments[0]!.end_ms = 0;
+    body.segments[0]!.start_ms = 100;
+    const res = await app.inject({
+      method: "POST",
+      url: "/internal/transcripts",
+      headers: HEADERS,
+      payload: body,
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("201 on a fresh insert with word_count populated", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/internal/transcripts",
+      headers: HEADERS,
+      payload: validBody(),
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json() as {
+      transcript_id: string;
+      asset_id: string;
+      workspace_id: string;
+      language: string;
+      model: string;
+      version: number;
+      word_count: number;
+      deduped: boolean;
+    };
+    expect(body.asset_id).toBe(ASSET_ID);
+    expect(body.workspace_id).toBe(VALID_WS);
+    expect(body.language).toBe("en");
+    expect(body.model).toBe("whisper.cpp/ggml-small");
+    expect(body.version).toBe(1);
+    expect(body.word_count).toBe(3); // 2 + 1 words across segments
+    expect(body.deduped).toBe(false);
+    expect(body.transcript_id).toBeTruthy();
+  });
+
+  it("200 with deduped=true on the second call with the same model", async () => {
+    const first = await app.inject({
+      method: "POST",
+      url: "/internal/transcripts",
+      headers: HEADERS,
+      payload: validBody(),
+    });
+    expect(first.statusCode).toBe(201);
+    const firstId = (first.json() as { transcript_id: string }).transcript_id;
+
+    const second = await app.inject({
+      method: "POST",
+      url: "/internal/transcripts",
+      headers: HEADERS,
+      payload: validBody(),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as { transcript_id: string; deduped: boolean; word_count: number };
+    expect(body.deduped).toBe(true);
+    expect(body.transcript_id).toBe(firstId);
+    expect(body.word_count).toBe(3);
   });
 });
