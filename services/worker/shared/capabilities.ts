@@ -21,7 +21,7 @@ import { TaskQueue, type TaskQueueName } from "./task-queues.js";
 export const PoolCapabilities: Readonly<Record<TaskQueueName, readonly string[]>> = Object.freeze({
   [TaskQueue.Light]: Object.freeze(["orchestration", "rest", "oauth-refresh"]),
   [TaskQueue.Media]: Object.freeze(["ffmpeg", "mlt", "remotion"]),
-  [TaskQueue.AiCpu]: Object.freeze(["whisper-cpu", "piper", "argos", "rembg", "lama-cpu"]),
+  [TaskQueue.AiCpu]: Object.freeze(["asr", "whisper-cpu", "piper", "argos", "rembg", "lama-cpu"]),
   [TaskQueue.AiGpu]: Object.freeze([
     "xtts",
     "sam2",
