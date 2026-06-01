@@ -11,7 +11,8 @@
  * `proxyActivities({ taskQueue: 'media' })` inside the workflow.
  *
  *   - T-031 IngestAssetWorkflow
- *   - T-040 TranscribeAssetWorkflow (later)
+ *   - T-040 TranscribeAssetWorkflow
  *   - T-062 RenderProjectWorkflow (later)
  */
 export { IngestAssetWorkflow } from "./ingest-asset.js";
+export { TranscribeAssetWorkflow } from "./transcribe-asset.js";

@@ -41,6 +41,20 @@ export interface InternalApiClient {
    * recover transient 5xx.
    */
   lookupAssetBySha256(workspaceId: string, sha256: string): Promise<LookupAssetResult | null>;
+  /**
+   * Read-only audio-rendition lookup (T-040). Returns the audio
+   * rendition (kind === "audio") for an asset in the given workspace,
+   * or `null` on a 404 (either the asset doesn't exist or has no
+   * audio rendition yet).
+   */
+  getAudioRendition(workspaceId: string, assetId: string): Promise<AudioRenditionResult | null>;
+  /**
+   * Write transcript header + segments + words. Idempotent on
+   * (asset_id, model): a re-run with the same model returns the
+   * existing row with `deduped: true` and the pre-existing
+   * `word_count` (T-040).
+   */
+  postTranscript(input: PostTranscriptInput): Promise<PostTranscriptResult>;
 }
 
 export interface PostAssetInput {
@@ -96,6 +110,60 @@ export interface LookupAssetResult {
   created_by: string | null;
   captured_via: string | null;
   tier_at_upload: string | null;
+  created_at: string;
+}
+
+/**
+ * Shape returned by `GET /internal/assets/:assetId/audio-rendition`
+ * (T-040). Mirrors the rendition wire payload but narrowed to the
+ * fields the workflow actually consumes — primarily the `uri` so
+ * `runWhisper` can stream the bytes.
+ */
+export interface AudioRenditionResult {
+  rendition_id: string;
+  asset_id: string;
+  workspace_id: string;
+  kind: string;
+  uri: string;
+  params_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface PostTranscriptWordInput {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface PostTranscriptSegmentInput {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  /** Mean per-token probability (0..1); will be stored as integer percent. */
+  confidence?: number | null;
+  /** Diarization label; nullable (T-042 populates this on the GPU path). */
+  speaker?: string | null;
+  words: PostTranscriptWordInput[];
+}
+
+export interface PostTranscriptInput {
+  workspace_id: string;
+  asset_id: string;
+  language: string;
+  /** `<engine>/<model>` (e.g. `whisper.cpp/ggml-small`). */
+  model: string;
+  segments: PostTranscriptSegmentInput[];
+}
+
+export interface PostTranscriptResult {
+  transcript_id: string;
+  asset_id: string;
+  workspace_id: string;
+  language: string;
+  model: string;
+  version: number;
+  word_count: number;
+  deduped: boolean;
   created_at: string;
 }
 
@@ -178,6 +246,17 @@ export function createInternalApiClient(opts: ApiClientOptions): InternalApiClie
     async lookupAssetBySha256(workspaceId, sha256) {
       const qs = new URLSearchParams({ workspace_id: workspaceId, sha256 }).toString();
       return send<LookupAssetResult>(`/internal/assets/by-sha256?${qs}`, { method: "GET" }, true);
+    },
+    async getAudioRendition(workspaceId, assetId) {
+      const qs = new URLSearchParams({ workspace_id: workspaceId }).toString();
+      return send<AudioRenditionResult>(
+        `/internal/assets/${encodeURIComponent(assetId)}/audio-rendition?${qs}`,
+        { method: "GET" },
+        true,
+      );
+    },
+    async postTranscript(input) {
+      return post<PostTranscriptInput, PostTranscriptResult>("/internal/transcripts", input);
     },
   };
 }

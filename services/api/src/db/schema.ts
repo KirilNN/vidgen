@@ -248,7 +248,14 @@ export const transcripts = pgTable(
     version: integer("version").notNull().default(1),
     createdAt: nowTs("created_at"),
   },
-  (t) => [index("transcripts_asset_idx").on(t.assetId)],
+  (t) => [
+    index("transcripts_asset_idx").on(t.assetId),
+    // T-040: `(asset_id, model)` is the idempotency key for
+    // `TranscribeAssetWorkflow`. A re-invocation with the same model
+    // collapses onto the existing row via ON CONFLICT DO NOTHING in
+    // `upsertTranscript` instead of producing duplicates.
+    uniqueIndex("transcripts_asset_model_unique").on(t.assetId, t.model),
+  ],
 );
 
 // ---- transcript_segments -----------------------------------------------------

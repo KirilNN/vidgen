@@ -1,32 +1,50 @@
 /**
- * services/worker/light/activities/enqueue-transcription — placeholder
- * for T-040 (T-031).
+ * services/worker/light/activities/enqueue-transcription — start the
+ * `TranscribeAssetWorkflow` from `IngestAssetWorkflow` (T-040).
  *
- * The ingest workflow needs to *hand off* to a transcription
- * workflow once audio is ready. T-040 ships the actual transcription
- * pipeline (Whisper.cpp on ai-cpu). Until then this activity:
+ * Previously a structured no-op placeholder (T-031). Now starts a
+ * separate Temporal workflow on the `light` queue with a workflow id
+ * keyed on `{asset_id, quality}`. That workflow id collapses retries
+ * of the same upload onto a single run while letting a future
+ * re-transcribe path (T-043) start a new run with a different
+ * quality and have it coexist with the original.
  *
- *   - Logs that transcription would be enqueued.
- *   - Returns success so the ingest workflow can complete.
- *
- * Replacing this with a real child workflow start in T-040 should be
- * a one-file change.
+ * The transcribe workflow runs separately from ingest because:
+ *   - Users can rerun transcription (different language / higher
+ *     quality model) without re-ingesting bytes (T-043).
+ *   - Coupling them as `executeChild` would balloon the ingest
+ *     workflow's history with every retranscribe.
  *
  * Architecture refs:
- *   - §3.2 — Whisper consumes the 16 kHz mono WAV we just produced.
- *   - §6.1 — orchestration is the light pool's job.
+ *   - §3.2 F2.4 — Whisper consumes the 16 kHz mono WAV from `extractAudio`.
+ *   - §6.1     — long ops as Temporal workflows.
+ *   - §6.2     — orchestration is the light pool's job.
+ *   - §11      — `workspace_id` on every workflow input.
  */
+import { getTranscribeWorkflowStarter } from "./temporal-client.js";
+
 export interface EnqueueTranscriptionInput {
   workspace_id: string;
   asset_id: string;
   audio_uri: string;
+  /** Optional BCP-47 language. Null/undefined → auto-detect in Whisper. */
+  language?: string | null;
+  /** Optional quality preset; ingest's default (omitted) lets the
+   *  transcribe workflow apply its standard model (ggml-small). */
+  quality?: "draft" | "standard" | "max" | null;
 }
 
 export interface EnqueueTranscriptionResult {
   workspace_id: string;
   asset_id: string;
-  /** Whether this call actually scheduled a child workflow (T-040). */
+  /** True once the child workflow start succeeded. */
   enqueued: boolean;
+  /** The newly-started (or re-attached) workflow's id; useful for
+   *  observability and links in the UI. */
+  workflow_id: string;
+  /** The first execution's run id; useful for logs only — retries
+   *  produce new run ids under the same workflow id. */
+  run_id: string;
 }
 
 export async function enqueueTranscription(
@@ -38,12 +56,19 @@ export async function enqueueTranscription(
   if (!input.asset_id || !input.audio_uri) {
     throw new Error("[worker/light/enqueueTranscription] asset_id and audio_uri are required");
   }
-  // T-040 will replace this body with a `proxyActivities({ taskQueue:
-  // 'ai-cpu' })` call into the Whisper pipeline; until then this is a
-  // structured no-op so the ingest workflow has a stable contract.
+  const starter = await getTranscribeWorkflowStarter();
+  const handle = await starter({
+    workspace_id: input.workspace_id,
+    asset_id: input.asset_id,
+    audio_uri: input.audio_uri,
+    language: input.language ?? null,
+    quality: input.quality ?? null,
+  });
   return {
     workspace_id: input.workspace_id,
     asset_id: input.asset_id,
-    enqueued: false,
+    enqueued: true,
+    workflow_id: handle.workflowId,
+    run_id: handle.runId,
   };
 }
