@@ -1188,6 +1188,22 @@ services:
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-app}
       NATS_URL: ${NATS_URL:-nats://nats:4222}
+      # T-041 runWhisper reads the audio rendition from MinIO and
+      # caches model files on the shared `models` volume below.
+      MINIO_ENDPOINT: ${MINIO_INTERNAL_ENDPOINT:-http://minio:9000}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-change-me}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-media-raw}
+      MINIO_BUCKET_DERIVED: ${MINIO_BUCKET_DERIVED:-media-derived}
+      MINIO_BUCKET_CHUNKS: ${MINIO_BUCKET_CHUNKS:-media-chunks}
+      MINIO_BUCKET_PUBLIC: ${MINIO_BUCKET_PUBLIC:-public}
+      WHISPER_MODELS_DIR: ${WHISPER_MODELS_DIR:-/models/whisper}
+      WHISPER_BIN: ${WHISPER_BIN:-whisper}
+      WHISPER_DEFAULT_MODEL: ${WHISPER_DEFAULT_MODEL:-ggml-small}
+      WHISPER_THREADS: ${WHISPER_THREADS:-4}
+    volumes:
+      - models:/models
     networks: [appnet]
 
   worker-ai-gpu:

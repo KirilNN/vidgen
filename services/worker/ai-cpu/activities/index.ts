@@ -1,13 +1,15 @@
 /**
  * services/worker/ai-cpu — activity registry (T-021).
  *
- * AI-CPU pool capabilities: whisper-cpu, piper, argos, rembg, lama-cpu.
+ * AI-CPU pool capabilities: asr (whisper-cpu), piper, argos, rembg, lama-cpu.
  * Activities ship empty at T-021; filled by:
- *   - T-041 transcribeWhisperCpu
+ *   - T-041 runWhisper (Whisper.cpp transcription)
  *   - T-080 enhanceAudio (DeepFilterNet — CPU mode)
  *   - T-130 translateText (Argos / MADLAD-small)
  *   - others.
  */
+
+export { runWhisper } from "./whisper.js";
 
 export async function ping(input: { workspace_id: string }): Promise<{
   ok: true;
