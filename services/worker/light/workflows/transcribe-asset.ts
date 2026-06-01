@@ -1,11 +1,14 @@
 /**
  * services/worker/light/workflows/transcribe-asset —
- * `TranscribeAssetWorkflow` (T-040).
+ * `TranscribeAssetWorkflow` (T-040 + T-042).
  *
- * Wires `runWhisper` (ai-cpu) into the persistence flow:
+ * Wires the chosen `runWhisper` backend into the persistence flow:
  *
  *   1. `loadAudio`            — fetch the audio rendition's URI.
- *   2. `runWhisper` (ai-cpu)  — produce segments + words.
+ *   2. `runWhisper`           — produce segments + words. Routed to
+ *                              ai-gpu (`whisperx`) when the caller
+ *                              requests `quality: 'max'`; otherwise
+ *                              ai-cpu (`whisper.cpp`). See T-042.
  *   3. `persistTranscript`    — POST /internal/transcripts (idempotent
  *                              on `(asset_id, model)` via migration 0003).
  *   4. `publishAssetTranscribed` — emit `asset.transcribed` on the bus.
@@ -17,8 +20,20 @@
  * returns `deduped: true` and the workflow still emits the event with
  * the same transcript_id.
  *
+ * Backend selection (T-042):
+ *   - `quality === 'max'` → ai-gpu queue. If no GPU worker is online
+ *     the activity will retry until one comes up — that's the right
+ *     failure mode because the GPU pool is opt-in infra (see ADR /
+ *     architecture §6.2). Callers who don't want to block should pass
+ *     `'standard'` or omit `quality`.
+ *   - everything else → ai-cpu queue (whisper.cpp, $0 default path).
+ *
+ * `transcripts.model` is the dedup key — the GPU adapter writes
+ * `whisperx/<name>`, the CPU adapter writes `whisper.cpp/<name>`, so
+ * both backends coexist as distinct rows on the same asset.
+ *
  * Architecture refs:
- *   - §3.2 F2.4 — transcript pipeline.
+ *   - §3.2 F2.4 — transcript pipeline (WhisperX is the GPU upgrade).
  *   - §5.1     — Postgres metadata only; all writes via the API.
  *   - §6.1/6.2 — long ops as Temporal workflows; cross-queue activities
  *               via `proxyActivities({ taskQueue })`.
@@ -28,6 +43,7 @@ import { proxyActivities } from "@temporalio/workflow";
 
 import type * as lightActivities from "../activities/index.js";
 import type * as aiCpuActivities from "../../ai-cpu/activities/index.js";
+import type * as aiGpuActivities from "../../ai-gpu/activities/index.js";
 
 const light = proxyActivities<typeof lightActivities>({
   // 5 min covers a generous worst case for the small API/storage
@@ -42,6 +58,17 @@ const light = proxyActivities<typeof lightActivities>({
 // 30 min is the same envelope the media pool uses for transcodes.
 const aiCpu = proxyActivities<typeof aiCpuActivities>({
   taskQueue: "ai-cpu",
+  startToCloseTimeout: "30 minutes",
+  retry: { maximumAttempts: 3 },
+});
+
+// WhisperX GPU adapter (T-042). Lives on its own task queue; the
+// adapter itself is a thin proxy to the sibling `whisperx` Python
+// container. Same 30-minute envelope as the CPU path — a `large-v3`
+// run on a 30-minute file fits comfortably; longer files still
+// finish in well under 30 min on any modern GPU.
+const aiGpu = proxyActivities<typeof aiGpuActivities>({
+  taskQueue: "ai-gpu",
   startToCloseTimeout: "30 minutes",
   retry: { maximumAttempts: 3 },
 });
@@ -95,10 +122,12 @@ export async function TranscribeAssetWorkflow(
     asset_id: input.asset_id,
   });
 
-  // Step 2: transcription on ai-cpu. We pass the URI we just
-  // validated (not `input.audio_uri`) so a renamed/moved rendition
-  // gets picked up automatically.
-  const whisper = await aiCpu.runWhisper({
+  // Step 2: transcription. Routed to ai-gpu when the caller asks for
+  // `quality: 'max'`, otherwise the $0 ai-cpu path. We pass the URI
+  // we just validated (not `input.audio_uri`) so a renamed/moved
+  // rendition gets picked up automatically.
+  const backend = input.quality === "max" ? aiGpu : aiCpu;
+  const whisper = await backend.runWhisper({
     workspace_id: input.workspace_id,
     asset_id: input.asset_id,
     audio_uri: audio.audio_uri,
@@ -117,9 +146,11 @@ export async function TranscribeAssetWorkflow(
       end_ms: s.end_ms,
       text: s.text,
       confidence: s.confidence,
-      // Speaker stays null for whisper.cpp (no diarization). T-042's
-      // WhisperX adapter will populate it.
-      speaker: null,
+      // CPU (whisper.cpp) leaves this undefined. GPU (WhisperX +
+      // pyannote) populates it with labels like `SPEAKER_00` when
+      // `HUGGINGFACE_TOKEN` is set in the whisperx container; null
+      // otherwise. Fall back to null in either case.
+      speaker: s.speaker ?? null,
       words: s.words.map((w) => ({
         start_ms: w.start_ms,
         end_ms: w.end_ms,

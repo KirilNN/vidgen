@@ -62,6 +62,10 @@ volumes:
   # hold any vidgen data — that is in Postgres / MinIO / Qdrant per
   # arch §5.1. Wiped by `down -v`; Novu re-seeds on next boot.
   mongo_data:
+  # WhisperX HuggingFace cache (T-042). The Python container downloads
+  # the alignment + diarisation weights into ~/.cache on first call;
+  # persisting them across restarts avoids the multi-GB cold-start tax.
+  whisperx_cache:
 
 # Single user-defined bridge network. All services (placeholder or real) join
 # this network so they can reach each other by service name.
@@ -1225,11 +1229,84 @@ services:
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-app}
       NATS_URL: ${NATS_URL:-nats://nats:4222}
+      # T-042 runWhisper (WhisperX) streams the audio rendition from
+      # MinIO and forwards it to the sibling `whisperx` container.
+      MINIO_ENDPOINT: ${MINIO_INTERNAL_ENDPOINT:-http://minio:9000}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-change-me}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-media-raw}
+      MINIO_BUCKET_DERIVED: ${MINIO_BUCKET_DERIVED:-media-derived}
+      MINIO_BUCKET_CHUNKS: ${MINIO_BUCKET_CHUNKS:-media-chunks}
+      MINIO_BUCKET_PUBLIC: ${MINIO_BUCKET_PUBLIC:-public}
+      # Where to reach the WhisperX Python service. Inside the compose
+      # network the hostname is the service name; outside, override.
+      WHISPERX_URL: ${WHISPERX_URL:-http://whisperx:8000}
+      WHISPERX_MODEL: ${WHISPERX_MODEL:-large-v3}
+      WHISPERX_TIMEOUT_MS: ${WHISPERX_TIMEOUT_MS:-1800000}
+    volumes:
+      - models:/models
     networks: [appnet]
     # GPU attachment lives in compose.gpu.override.yml (T-003 scaffold);
     # without it the container starts fine but any activity that calls
     # CUDA will fail at runtime. That's acceptable for dev — operators
     # only deploy this pool when a GPU is attached.
+
+  # --- whisperx ----------------------------------------------------------
+  # WhisperX Python service (T-042).
+  #
+  # Sibling to `worker-ai-gpu`: keeps Python + CUDA + pyannote system
+  # dependencies out of the Node worker image. The Node `runWhisper`
+  # adapter posts audio bytes here as `multipart/form-data`; this
+  # container runs faster-whisper + wav2vec2 alignment + (optional)
+  # pyannote diarisation and returns the segment-level JSON.
+  #
+  # Architecture references:
+  #   - §3.2 F2.4 — WhisperX is the GPU upgrade for transcription.
+  #   - §6.2     — ai-gpu pool capability.
+  #
+  # Diarisation: silently skipped when HUGGINGFACE_TOKEN is unset
+  # (pyannote requires a HF licence acceptance). The transcript is
+  # still produced; segments just have `speaker: null`.
+  #
+  # GPU: the default Dockerfile installs CPU torch so the container
+  # boots on any host. Override the image (or the install command) in
+  # compose.gpu.override.yml when a CUDA device is attached.
+  whisperx:
+    build:
+      context: ../../services/worker/ai-gpu/whisperx
+      dockerfile: Dockerfile
+    image: vidgen/whisperx:dev
+    container_name: vidgen-whisperx
+    profiles: [ai-gpu]
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      WHISPERX_MODEL: ${WHISPERX_MODEL:-large-v3}
+      WHISPERX_COMPUTE_TYPE: ${WHISPERX_COMPUTE_TYPE:-float16}
+      WHISPERX_DEVICE: ${WHISPERX_DEVICE:-cpu}
+      # Empty = no diarisation; the request's `diarize=true` is
+      # ignored without a token. Operators set this only after
+      # accepting the pyannote licence on huggingface.co.
+      HUGGINGFACE_TOKEN: ${HUGGINGFACE_TOKEN:-}
+    volumes:
+      # Shared with worker-ai-gpu so model weights downloaded once on
+      # a fresh box are reused across both containers.
+      - models:/models
+      - whisperx_cache:/root/.cache
+    networks: [appnet]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
 
   # --- media --------------------------------------------------------------
   # (worker-media moved into the worker pools block above; the old
