@@ -13,9 +13,12 @@
  *   - §11  — RLS via `current_workspace_id()` keys off the GUC set
  *            inside `withWorkspace`.
  *   - E6   — content-addressed dedup via `UNIQUE (workspace_id,
- *            sha256)`. The `upsertAsset` helper returns the existing
- *            row when the sha256 already exists for the workspace,
- *            laying the foundation T-033 will lean on.
+ *            sha256)`. `upsertAsset` returns the existing row when
+ *            the sha256 already exists for the workspace; T-033 also
+ *            exposes `findAssetBySha256` as a read-only lookup so
+ *            workflows can hydrate metadata (e.g. duration) on a
+ *            dedup short-circuit without going through the upsert
+ *            again.
  */
 import { and, eq, sql } from "drizzle-orm";
 import { withWorkspace } from "./client.js";
@@ -53,8 +56,8 @@ export interface CreateAssetInput {
  * T-011 makes the ON CONFLICT predicate cheap and race-free.
  *
  * Returns `{ row, deduped }` so the workflow can short-circuit
- * transcoding when `deduped === true` (T-033 lands the smarter
- * caller; T-031 is the first user and treats `deduped` as a hint).
+ * transcoding when `deduped === true` (T-033 wires the workflow's
+ * dedup short-circuit through this signal).
  */
 export async function upsertAsset(
   input: CreateAssetInput,
@@ -109,6 +112,33 @@ export async function findAssetById(
       .select()
       .from(assets)
       .where(and(eq(assets.assetId, assetId), eq(assets.workspaceId, workspaceId)))
+      .limit(1);
+    return rows[0] ? mapRow(rows[0]) : null;
+  });
+}
+
+/**
+ * Read-only lookup by content hash, scoped to a workspace (T-033).
+ *
+ * The unique `(workspace_id, sha256)` index makes this an O(1)
+ * single-row probe. Callers in the worker use it to hydrate the
+ * original asset's metadata (notably `duration_ms`) when
+ * `finalizeUpload` reports a dedup hit, so the published
+ * `asset.ingested` event carries the same duration consumers saw
+ * when the original asset was ingested.
+ *
+ * Returns `null` (not throws) on a miss — "not found" is a normal
+ * outcome on the dedup-lookup path.
+ */
+export async function findAssetBySha256(
+  workspaceId: string,
+  sha256: string,
+): Promise<AssetRow | null> {
+  return withWorkspace(workspaceId, async (tx) => {
+    const rows = await tx
+      .select()
+      .from(assets)
+      .where(and(eq(assets.workspaceId, workspaceId), eq(assets.sha256, sha256)))
       .limit(1);
     return rows[0] ? mapRow(rows[0]) : null;
   });

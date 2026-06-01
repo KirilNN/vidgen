@@ -14,6 +14,11 @@
  *   - `enqueueTranscription`   — placeholder until T-040.
  *   - `publishAssetIngested`   — emit `asset.ingested` on the bus.
  *
+ * T-033 adds:
+ *   - `lookupExistingAsset`    — GET /internal/assets/by-sha256, the
+ *                                read side of the content-addressed
+ *                                dedup primitive.
+ *
  * The cross-queue ffmpeg activities (`probeMedia`,
  * `transcodeMezzanine`, `extractAudio`) live in the media pool — the
  * workflow accesses them through `proxyActivities({ taskQueue:
@@ -21,12 +26,14 @@
  *
  * Architecture refs:
  *   - §6.2 — light pool capabilities: orchestration, REST, OAuth refresh.
+ *   - E6   — content-addressed dedup (lookupExistingAsset).
  */
 
 export { finalizeUpload } from "./finalize-upload.js";
 export { createRendition } from "./create-rendition.js";
 export { enqueueTranscription } from "./enqueue-transcription.js";
 export { publishAssetIngested } from "./publish-event.js";
+export { lookupExistingAsset } from "./dedup.js";
 
 /**
  * Heartbeat activity that returns a structured pong. Exists so the

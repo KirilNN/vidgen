@@ -143,6 +143,8 @@ vi.mock("../db/assets-repo.ts", () => ({
     return { row, deduped: false };
   },
   findAssetById: async () => null,
+  findAssetBySha256: async (workspaceId: string, sha256: string) =>
+    store.assets.find((a) => a.workspaceId === workspaceId && a.sha256 === sha256) ?? null,
   updateAssetDuration: async () => {},
 }));
 
@@ -503,5 +505,106 @@ describe("internal HMAC-protected endpoints", () => {
     const body = res.json();
     expect(body.kind).toBe("mezzanine");
     expect(body.uri).toContain("mezz.mp4");
+  });
+});
+
+// T-033 — GET /internal/assets/by-sha256 is the read side of the
+// content-addressed dedup primitive. The IngestAssetWorkflow calls
+// it inside the dedup short-circuit so the published
+// `asset.ingested` event carries the same metadata (notably
+// `duration_ms`) consumers saw on the original ingest.
+describe("GET /internal/assets/by-sha256 (T-033)", () => {
+  const sha = "b".repeat(64);
+  const HEADERS = { "x-vidgen-internal-token": INTERNAL_TOKEN } as const;
+
+  async function seedAsset(durationMs: number | null = 12_345): Promise<void> {
+    store.assets.push({
+      assetId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      workspaceId: VALID_WS,
+      sourceUri: "s3://media-raw/ws-acme/cccc/source.mp4",
+      sha256: sha,
+      mime: "video/mp4",
+      durationMs,
+      createdBy: null,
+      capturedVia: "tus",
+      tierAtUpload: "free",
+      createdAt: new Date("2024-01-02T03:04:05Z"),
+    });
+  }
+
+  it("401 without the internal token", async () => {
+    await seedAsset();
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/by-sha256?workspace_id=${VALID_WS}&sha256=${sha}`,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("400 when workspace_id is missing", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/by-sha256?sha256=${sha}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("400 when sha256 is malformed", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/by-sha256?workspace_id=${VALID_WS}&sha256=not-hex`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("404 when no asset with that sha256 exists in the workspace", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/by-sha256?workspace_id=${VALID_WS}&sha256=${sha}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(404);
+    const body = res.json() as { title: string; status: number };
+    expect(body.status).toBe(404);
+  });
+
+  it("200 with the asset wire payload (including duration_ms) on a hit", async () => {
+    await seedAsset(54_321);
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/by-sha256?workspace_id=${VALID_WS}&sha256=${sha}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      asset_id: string;
+      workspace_id: string;
+      sha256: string;
+      duration_ms: number | null;
+      mime: string;
+      tier_at_upload: string | null;
+      created_at: string;
+    };
+    expect(body.asset_id).toBe("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    expect(body.workspace_id).toBe(VALID_WS);
+    expect(body.sha256).toBe(sha);
+    expect(body.duration_ms).toBe(54_321);
+    expect(body.mime).toBe("video/mp4");
+    expect(body.tier_at_upload).toBe("free");
+    // ISO timestamp serialisation — Date → string round-trip.
+    expect(body.created_at).toBe("2024-01-02T03:04:05.000Z");
+  });
+
+  it("returns duration_ms=null cleanly when the asset row has none", async () => {
+    await seedAsset(null);
+    const res = await app.inject({
+      method: "GET",
+      url: `/internal/assets/by-sha256?workspace_id=${VALID_WS}&sha256=${sha}`,
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { duration_ms: number | null }).duration_ms).toBeNull();
   });
 });

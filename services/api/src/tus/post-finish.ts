@@ -1,5 +1,6 @@
 /**
- * services/api/src/tus/post-finish — tusd `post-finish` hook (T-030/31).
+ * services/api/src/tus/post-finish — tusd `post-finish` hook (T-030/31,
+ * dedup behavior finalized in T-033).
  *
  * Called by tusd AFTER the final PATCH completes (Upload-Length ==
  * Upload-Offset). We use this signal to start the
@@ -21,13 +22,20 @@
  *     Temporal returns the existing handle.
  *   - On retries from a *different* upload (e.g. the same browser
  *     starts the upload twice), the asset_ids differ but the
- *     workflow's content-hash dedup catches it and returns the
- *     existing asset.
+ *     workflow's content-hash dedup (T-033) catches it inside
+ *     `finalizeUpload` → `upsertAsset` → `(workspace_id, sha256)`
+ *     unique index, then `lookupExistingAsset` hydrates the original
+ *     asset's metadata onto the emitted `asset.ingested` event.
+ *     Net result for the user: one row, one set of derivatives.
  *
  * Architecture refs:
  *   - §6.1 — long ops are Temporal workflows.
  *   - §3.1 — ingest pipeline is the canonical entry point for media
  *     bytes.
+ *   - E6   — content-addressed dedup; this hook does NOT short-circuit
+ *     on a client-supplied hash (the client can lie). Dedup happens
+ *     inside the workflow after the bytes have been re-hashed
+ *     server-side.
  */
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";

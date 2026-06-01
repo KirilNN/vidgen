@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# vidgen — Ingest pipeline smoke script (T-030 / T-031 / T-032)
+# vidgen — Ingest pipeline smoke script (T-030 / T-031 / T-032 / T-033)
 #
-# Verifies the acceptance criteria of the three ingest tickets end-to-end:
+# Verifies the acceptance criteria of the ingest tickets end-to-end:
 #
 #   T-030 (tus resumable uploads)
 #     - `tusd` sidecar starts in the `core` profile and is reachable
@@ -24,6 +24,12 @@
 #     - `vidgen-worker-media` container has ffmpeg + ffprobe on PATH.
 #     - The mezzanine + audio rendition outputs land in
 #       `media-derived/{ws}/{asset}/`.
+#
+#   T-033 (content-addressed dedup on upload finalize)
+#     - Uploading the SAME content twice (different chunk keys, same
+#       bytes ⇒ same sha256) lands ONE assets row and ONE set of
+#       derivatives. The second workflow short-circuits at finalize
+#       and publishes `asset.ingested` with `deduped: true`.
 #
 # Exit codes:
 #   0 -> all checks passed
@@ -60,10 +66,10 @@ NAMESPACE="${TEMPORAL_NAMESPACE:-app}"
 INGEST_QUEUE="${INGEST_TASK_QUEUE:-light}"
 TUSD_PORT="${TUSD_PORT:-1080}"
 
-echo "T-030/31/32 ingest pipeline smoke — task queue: $INGEST_QUEUE, tusd port: $TUSD_PORT"
+echo "T-030/31/32/33 ingest pipeline smoke — task queue: $INGEST_QUEUE, tusd port: $TUSD_PORT"
 
 # ---- 0. ensure containers are up --------------------------------------
-echo "[0/7] containers (tusd + worker-media + nats)"
+echo "[0/8] containers (tusd + worker-media + nats)"
 for c in vidgen-tusd vidgen-worker-media vidgen-api vidgen-minio vidgen-nats; do
   state=$(docker inspect --format '{{.State.Status}}' "$c" 2>/dev/null || echo missing)
   if [[ "$state" != "running" ]]; then
@@ -77,7 +83,7 @@ for c in vidgen-tusd vidgen-worker-media vidgen-api vidgen-minio vidgen-nats; do
 done
 
 # ---- 1. tusd reachable + serving metrics ------------------------------
-echo "[1/7] tusd metrics endpoint"
+echo "[1/8] tusd metrics endpoint"
 # tusd /metrics is plain text (Prometheus exposition format). The
 # baseline tusd_* metrics exist as soon as the server starts even with
 # zero uploads.
@@ -89,7 +95,7 @@ else
 fi
 
 # ---- 2. ffmpeg + ffprobe inside the media container -------------------
-echo "[2/7] ffmpeg / ffprobe on the media-pool container"
+echo "[2/8] ffmpeg / ffprobe on the media-pool container"
 docker exec vidgen-worker-media ffmpeg -version >/dev/null 2>&1 \
   || fail "ffmpeg missing from vidgen-worker-media"
 docker exec vidgen-worker-media ffprobe -version >/dev/null 2>&1 \
@@ -97,7 +103,7 @@ docker exec vidgen-worker-media ffprobe -version >/dev/null 2>&1 \
 pass "ffmpeg + ffprobe present"
 
 # ---- 3. internal HMAC-protected endpoints reject unauthenticated -----
-echo "[3/7] /internal/assets rejects without HMAC token"
+echo "[3/8] /internal/assets rejects without HMAC token"
 # Use docker exec'd curl so we hit the API on the compose network
 # (avoids depending on a host port mapping).
 unauth=$(docker exec vidgen-api node -e '
@@ -116,14 +122,16 @@ fi
 
 # ---- 4. post-finish triggers a workflow on the ingest queue -----------
 if (( QUICK )); then
-  echo "[4/7] skipped (--quick)"
-  echo "[5/7] skipped (--quick)"
-  echo "[6/7] all quick checks passed"
-  echo "✓ T-030/31/32 quick smoke OK"
+  echo "[4/8] skipped (--quick)"
+  echo "[5/8] skipped (--quick)"
+  echo "[6/8] skipped (--quick)"
+  echo "[7/8] skipped (--quick)"
+  echo "[8/8] all quick checks passed"
+  echo "✓ T-030/31/32/33 quick smoke OK"
   exit 0
 fi
 
-echo "[4/7] post-finish hook starts IngestAssetWorkflow"
+echo "[4/8] post-finish hook starts IngestAssetWorkflow"
 # Start a JetStream subscriber on asset.> BEFORE we publish so the
 # Interest retention stream doesn't drop our message before we can
 # verify it.
@@ -231,7 +239,7 @@ WORKFLOW_ID=$(echo "$last_line" | node -e '
 pass "workflow $WORKFLOW_ID started"
 
 # ---- 5. wait for the workflow to complete -----------------------------
-echo "[5/7] workflow completes within 60s"
+echo "[5/8] workflow completes within 60s"
 $COMPOSE --profile dev up -d temporal-admin-tools >/dev/null 2>&1 || true
 for i in $(seq 1 30); do
   out=$($COMPOSE exec -T temporal-admin-tools \
@@ -250,7 +258,7 @@ for i in $(seq 1 30); do
 done
 
 # ---- 6. rendition outputs landed in media-derived ---------------------
-echo "[6/7] rendition outputs in media-derived"
+echo "[6/8] rendition outputs in media-derived"
 listing=$(docker exec vidgen-minio mc ls --recursive "localmc/media-derived/$SMOKE_WS/" 2>&1 || true)
 if echo "$listing" | grep -q "mezz.mp4"; then
   pass "media-derived/$SMOKE_WS/.../mezz.mp4 present"
@@ -264,16 +272,146 @@ else
 fi
 
 # ---- 7. asset.ingested was published on the JetStream bus -------------
-echo "[7/7] NATS asset.ingested event captured by subscriber"
+echo "[7/8] NATS asset.ingested event captured by subscriber"
 sub_logs=$(docker logs vidgen-smoke-nats-sub 2>&1 || true)
-docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+# NOTE: we deliberately do NOT remove the subscriber here — step 8
+# (T-033 dedup) needs it alive to capture the SECOND post-finish's
+# event and confirm it carries `deduped:true`.
 if echo "$sub_logs" | grep -q "asset.ingested"; then
   pass "saw asset.ingested on subject asset.>"
 elif echo "$sub_logs" | grep -qi '"asset_id"'; then
   pass "saw event with asset_id on subject asset.>"
 else
   echo "$sub_logs" | tail -20
+  docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
   fail "subscriber did not capture an asset.* event"
 fi
 
-echo "✓ T-030/31/32 smoke OK"
+# ---- 8. T-033 dedup: re-upload same content → 1 row + 1 set of derivatives
+echo "[8/8] dedup short-circuit on re-upload of identical content"
+
+# busybox sha256sum is on the minio container — compute the seeded
+# chunk's hash so we can query Postgres for the row count.
+SMOKE_SHA=$(docker exec vidgen-minio sha256sum /tmp/smoke.bin | awk '{print $1}')
+[[ -n "$SMOKE_SHA" ]] || { docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true; fail "could not compute sha256 of seeded chunk"; }
+
+row_count=$(docker exec -i vidgen-postgres psql -U postgres -d vidgen -tA \
+  -c "SELECT count(*) FROM assets WHERE sha256='$SMOKE_SHA' AND workspace_id='$SMOKE_WS';" 2>&1 || true)
+if [[ "$row_count" != "1" ]]; then
+  docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+  fail "expected 1 assets row for sha after first upload, got '$row_count'"
+fi
+pass "baseline: 1 assets row for sha256=$SMOKE_SHA"
+
+# Same bytes, different chunk key — this is what an "uploaded the
+# same file twice from the browser" scenario looks like to the API.
+SMOKE_UPLOAD_KEY_2="smoke-upload-dedup-$RANDOM"
+docker exec vidgen-minio mc cp /tmp/smoke.bin "localmc/media-chunks/$SMOKE_UPLOAD_KEY_2" >/dev/null \
+  || { docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true; fail "could not seed second chunk into MinIO"; }
+pass "seeded media-chunks/$SMOKE_UPLOAD_KEY_2 (same bytes, different key)"
+
+WORKFLOW_RESPONSE_2=$(docker exec vidgen-api node -e '
+  const payload = {
+    Type: "post-finish",
+    Event: {
+      Upload: {
+        ID: "'"$SMOKE_UPLOAD_KEY_2"'",
+        Size: 1024,
+        MetaData: {
+          workspaceId: "'"$SMOKE_WS"'",
+          userId: "'"$SMOKE_USER"'",
+          original_filename: "smoke-dup.mp4",
+          mime: "video/mp4",
+        },
+        Storage: { Key: "'"$SMOKE_UPLOAD_KEY_2"'" },
+      },
+    },
+  };
+  const res = await fetch("http://localhost:3001/internal/tus/post-finish", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = await res.text();
+  console.log(JSON.stringify({ status: res.status, body }));
+' 2>&1 || true)
+
+last_line_2=$(echo "$WORKFLOW_RESPONSE_2" | tail -1)
+case "$last_line_2" in
+  *'"status":200'*) pass "second post-finish returned 200" ;;
+  *)
+    docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+    fail "second post-finish unexpected: $WORKFLOW_RESPONSE_2"
+    ;;
+esac
+
+WORKFLOW_ID_2=$(echo "$last_line_2" | node -e '
+  let data = "";
+  process.stdin.on("data", (c) => { data += c; });
+  process.stdin.on("end", () => {
+    const wrap = JSON.parse(data);
+    const inner = JSON.parse(wrap.body);
+    console.log(inner.workflow_id ?? "");
+  });
+' 2>/dev/null || echo "")
+if [[ -z "$WORKFLOW_ID_2" ]]; then
+  docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+  fail "second post-finish did not return a workflow_id"
+fi
+pass "second workflow $WORKFLOW_ID_2 started"
+
+# Dedup short-circuit avoids probe + transcode → should complete fast.
+for i in $(seq 1 30); do
+  out=$($COMPOSE exec -T temporal-admin-tools \
+    temporal workflow describe --workflow-id "$WORKFLOW_ID_2" --namespace "$NAMESPACE" 2>&1 || true)
+  if echo "$out" | grep -qi "Completed"; then
+    pass "second workflow $WORKFLOW_ID_2 Completed (dedup short-circuit)"
+    break
+  fi
+  if echo "$out" | grep -qi "Failed\|Terminated\|Canceled"; then
+    docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+    fail "second workflow $WORKFLOW_ID_2 ended in failure:\n$out"
+  fi
+  sleep 2
+  if (( i == 30 )); then
+    docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+    fail "second workflow did not complete within 60s:\n$out"
+  fi
+done
+
+# After both uploads: still EXACTLY one row for the sha.
+row_count_after=$(docker exec -i vidgen-postgres psql -U postgres -d vidgen -tA \
+  -c "SELECT count(*) FROM assets WHERE sha256='$SMOKE_SHA' AND workspace_id='$SMOKE_WS';" 2>&1 || true)
+if [[ "$row_count_after" != "1" ]]; then
+  docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+  fail "expected 1 assets row after dedup, got '$row_count_after'"
+fi
+pass "assets table: still exactly one row for sha256=$SMOKE_SHA (no duplicate insert)"
+
+# After both uploads: still ONE mezz.mp4 + ONE audio.wav in the
+# workspace's derived bucket (the dedup short-circuit must skip
+# probe + transcode → no new objects).
+listing2=$(docker exec vidgen-minio mc ls --recursive "localmc/media-derived/$SMOKE_WS/" 2>&1 || true)
+mezz_count=$(echo "$listing2" | grep -c "mezz.mp4" || true)
+audio_count=$(echo "$listing2" | grep -c "audio.wav" || true)
+if [[ "$mezz_count" != "1" ]]; then
+  docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+  fail "expected 1 mezz.mp4 in media-derived/$SMOKE_WS after dedup, got $mezz_count:\n$listing2"
+fi
+if [[ "$audio_count" != "1" ]]; then
+  docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+  fail "expected 1 audio.wav in media-derived/$SMOKE_WS after dedup, got $audio_count:\n$listing2"
+fi
+pass "media-derived/$SMOKE_WS: exactly one mezz.mp4 + one audio.wav"
+
+# The second event on the bus must carry deduped:true.
+sub_logs2=$(docker logs vidgen-smoke-nats-sub 2>&1 || true)
+docker rm -f vidgen-smoke-nats-sub >/dev/null 2>&1 || true
+if echo "$sub_logs2" | grep -q '"deduped":true'; then
+  pass "captured asset.ingested event with \"deduped\":true"
+else
+  echo "$sub_logs2" | tail -30
+  fail "no asset.ingested event with \"deduped\":true in subscriber logs"
+fi
+
+echo "✓ T-030/31/32/33 smoke OK"

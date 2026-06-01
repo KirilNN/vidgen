@@ -1,32 +1,39 @@
 /**
  * services/api/src/tus/internal-routes — `/internal/assets` +
- * `/internal/renditions` write endpoints (T-031).
+ * `/internal/renditions` write endpoints (T-031), plus the
+ * `/internal/assets/by-sha256` read endpoint (T-033).
  *
  * The worker can't reach the DB directly: it lives in its own
  * container, doesn't have the postgres adapter wired, and we want
  * data ownership to stay in the API service (one writer, one place to
- * audit). So we expose two narrow internal endpoints that the
- * worker's light-pool activities (`finalize-upload`,
- * `create-rendition`) call over HTTP.
+ * audit). So we expose narrow internal endpoints that the worker's
+ * light-pool activities (`finalize-upload`, `create-rendition`,
+ * `lookup-existing-asset`) call over HTTP.
  *
- * Both endpoints are guarded by `requireInternalToken` — the same
+ * All endpoints are guarded by `requireInternalToken` — the same
  * HMAC shared secret tusd uses. They are NOT in the public OpenAPI
  * spec (different auth, different SLA, no SDK exposure).
  *
- * Why these are the *only* worker→API writes:
+ * Why these are the *only* worker→API touch-points:
  *   - Asset create + rendition create are the two metadata writes
  *     `IngestAssetWorkflow` performs. Everything else
  *     (publish-event, enqueue-transcription) goes via NATS / Temporal,
  *     not the DB.
+ *   - The by-sha256 lookup is the only read the worker needs — it
+ *     hydrates the original asset's metadata on a dedup short-circuit
+ *     so the published `asset.ingested` event carries the same
+ *     duration consumers saw on the original ingest (T-033).
  *
  * Architecture refs:
  *   - §5.1 — Postgres metadata only; the API owns those writes.
  *   - §6.1, §6.2 — workers do bytes, API does metadata.
  *   - §11    — `withWorkspace` in the repo enforces RLS so a bad
  *              caller can't cross workspaces even with the token.
+ *   - E6     — content-addressed dedup; sha256 lookup is the read
+ *              side of that primitive.
  */
 import type { FastifyInstance } from "fastify";
-import { upsertAsset, type AssetRow } from "../db/assets-repo.js";
+import { findAssetBySha256, upsertAsset, type AssetRow } from "../db/assets-repo.js";
 import { upsertRendition, type RenditionRow } from "../db/renditions-repo.js";
 import { requireInternalToken } from "./auth.js";
 
@@ -82,6 +89,66 @@ function renditionToWire(row: RenditionRow): Record<string, unknown> {
 }
 
 export function registerInternalAssetRoutes(app: FastifyInstance): void {
+  // ---- GET /internal/assets/by-sha256 --------------------------------------
+  //
+  // Read-only lookup used by the worker's `lookupExistingAsset`
+  // activity (T-033). Returns the asset wire shape on a hit, 404
+  // problem+json on a miss. GET (not POST) because the call is
+  // idempotent and cache-friendly; 404 (not 204) so the worker can
+  // distinguish "no such asset" from "asset exists but empty body".
+  app.get(
+    "/internal/assets/by-sha256",
+    { preHandler: [requireInternalToken] },
+    async (req, reply) => {
+      const query = (req.query ?? {}) as { workspace_id?: string; sha256?: string };
+      const workspace_id = query.workspace_id;
+      const sha256 = query.sha256;
+      if (!workspace_id || !WORKSPACE_ID_RE.test(workspace_id)) {
+        return reply.code(400).type("application/problem+json").send({
+          type: "about:blank",
+          title: "Bad Request",
+          status: 400,
+          detail: "workspace_id missing or malformed",
+          instance: req.url,
+        });
+      }
+      if (!sha256 || !SHA256_RE.test(sha256)) {
+        return reply.code(400).type("application/problem+json").send({
+          type: "about:blank",
+          title: "Bad Request",
+          status: 400,
+          detail: "sha256 missing or not 64 lowercase hex chars",
+          instance: req.url,
+        });
+      }
+      try {
+        const row = await findAssetBySha256(workspace_id, sha256);
+        if (!row) {
+          return reply.code(404).type("application/problem+json").send({
+            type: "about:blank",
+            title: "Not Found",
+            status: 404,
+            detail: "no asset with that sha256 in this workspace",
+            instance: req.url,
+          });
+        }
+        return reply.code(200).send(assetToWire(row));
+      } catch (err) {
+        req.log.error(
+          { err: { message: (err as Error).message }, workspace_id, sha256 },
+          "internal asset lookup failed",
+        );
+        return reply.code(500).type("application/problem+json").send({
+          type: "about:blank",
+          title: "Internal Server Error",
+          status: 500,
+          detail: "asset lookup failed",
+          instance: req.url,
+        });
+      }
+    },
+  );
+
   // ---- POST /internal/assets ------------------------------------------------
   app.post("/internal/assets", { preHandler: [requireInternalToken] }, async (req, reply) => {
     const body = (req.body ?? {}) as CreateAssetBody;
