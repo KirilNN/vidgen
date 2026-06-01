@@ -119,6 +119,12 @@ function buildApi(opts: { dedup?: boolean; throws?: Error } = {}): ApiRecorder {
       };
       return result;
     },
+    // T-033 introduced this on the client; finalize-upload tests
+    // don't exercise the lookup, but the interface contract must be
+    // satisfied so the recorder type-checks as an InternalApiClient.
+    async lookupAssetBySha256() {
+      return null;
+    },
   };
 }
 

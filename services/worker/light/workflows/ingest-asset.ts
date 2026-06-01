@@ -1,6 +1,6 @@
 /**
  * services/worker/light/workflows/ingest-asset — IngestAssetWorkflow
- * (T-031).
+ * (T-031, dedup short-circuit hardened in T-033).
  *
  * Steps (idempotent on `asset_id`):
  *
@@ -8,10 +8,13 @@
  *                          computes sha256, writes the `assets` row.
  *                          Returns `deduped` if an existing asset
  *                          matched.
- *   2. **Short-circuit on dedup**: when `deduped === true`, jump
- *      straight to step 6 (publishAssetIngested) so consumers still
- *      get an event for the existing asset. We do NOT re-transcode
- *      bytes we already have.
+ *   2. **Short-circuit on dedup (T-033)**: when `deduped === true`,
+ *      fetch the original asset's persisted `duration_ms` via
+ *      `lookupExistingAsset` and jump straight to step 6
+ *      (publishAssetIngested) so consumers still get an event for
+ *      the existing asset *with the same duration the original
+ *      ingest emitted*. We do NOT re-transcode bytes we already
+ *      have.
  *   3. `probeMedia`       — (media queue) returns duration; we then
  *                          parallel-fan-out:
  *   4a. `transcodeMezzanine` (media queue) → renditions row
@@ -32,6 +35,8 @@
  *   - §6.1 — long ops as Temporal workflows.
  *   - §6.2 — cross-queue activities via proxyActivities({taskQueue}).
  *   - §11  — `workspace_id` on every activity input + every event.
+ *   - E6   — content-addressed dedup; the short-circuit at step 2 is
+ *            the workflow-side enforcement of that principle.
  */
 import { proxyActivities } from "@temporalio/workflow";
 
@@ -98,14 +103,26 @@ export async function IngestAssetWorkflow(
     ...(input.created_by ? { created_by: input.created_by } : {}),
   });
 
-  // Dedup short-circuit: bytes already exist, no need to re-transcode.
+  // Dedup short-circuit (T-033): bytes already exist, no need to
+  // re-transcode. We do still publish `asset.ingested` so downstream
+  // consumers (webhooks, the future activity-feed UI) see a uniform
+  // signal — they distinguish "new" from "duplicate" via the
+  // `deduped` boolean. To keep the event payload faithful to what
+  // consumers saw on the original ingest, look up the existing row
+  // and re-emit its `duration_ms` (legacy rows missing a duration
+  // surface as `0`, which the AssetIngested schema accepts).
   if (finalized.deduped) {
+    const existing = await light.lookupExistingAsset({
+      workspace_id: finalized.workspace_id,
+      sha256: finalized.sha256,
+    });
+    const durationMs = existing?.duration_ms ?? 0;
     await light.publishAssetIngested({
       workspace_id: finalized.workspace_id,
       asset_id: finalized.asset_id,
       source_uri: finalized.source_uri,
       sha256: finalized.sha256,
-      duration_ms: 0, // duration unknown without a re-probe; T-033 may persist & re-emit.
+      duration_ms: durationMs,
       deduped: true,
     });
     return {
@@ -113,7 +130,7 @@ export async function IngestAssetWorkflow(
       asset_id: finalized.asset_id,
       source_uri: finalized.source_uri,
       sha256: finalized.sha256,
-      duration_ms: 0,
+      duration_ms: durationMs,
       deduped: true,
       rendition_ids: {},
     };

@@ -34,6 +34,13 @@ export interface ApiClientOptions {
 export interface InternalApiClient {
   postAsset(input: PostAssetInput): Promise<PostAssetResult>;
   postRendition(input: PostRenditionInput): Promise<PostRenditionResult>;
+  /**
+   * Read-only sha256 lookup (T-033). Returns the existing asset's
+   * metadata when one is present in the workspace; returns `null` on
+   * a 404. Anything else throws — the activity's retry policy will
+   * recover transient 5xx.
+   */
+  lookupAssetBySha256(workspaceId: string, sha256: string): Promise<LookupAssetResult | null>;
 }
 
 export interface PostAssetInput {
@@ -75,6 +82,24 @@ export interface PostRenditionResult {
 }
 
 /**
+ * Shape returned by `GET /internal/assets/by-sha256` (T-033). Matches
+ * the persistent asset row's wire form. `duration_ms` is `null` for
+ * legacy/in-flight rows that haven't had a probe land yet.
+ */
+export interface LookupAssetResult {
+  asset_id: string;
+  workspace_id: string;
+  source_uri: string;
+  sha256: string;
+  mime: string;
+  duration_ms: number | null;
+  created_by: string | null;
+  captured_via: string | null;
+  tier_at_upload: string | null;
+  created_at: string;
+}
+
+/**
  * Build a small fetch-based client with simple exponential backoff for
  * 5xx / network errors. We do NOT retry on 4xx — those are
  * programming bugs that retries would only mask.
@@ -84,24 +109,36 @@ export function createInternalApiClient(opts: ApiClientOptions): InternalApiClie
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const maxAttempts = Math.max(1, opts.retries ?? 3);
 
-  async function request<TIn, TOut>(path: string, body: TIn): Promise<TOut> {
+  /**
+   * Generic retrying fetch. `allow404=true` makes the caller see
+   * `null` instead of an error when the response is a clean 404 —
+   * used by the read-only lookup endpoints (T-033).
+   */
+  async function send<TOut>(
+    path: string,
+    init: { method: "GET"; body?: undefined } | { method: "POST"; body: unknown },
+    allow404 = false,
+  ): Promise<TOut | null> {
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const res = await fetch(`${base}${path}`, {
-          method: "POST",
+          method: init.method,
           headers: {
             "content-type": "application/json",
             [INTERNAL_TOKEN_HEADER]: opts.token,
           },
-          body: JSON.stringify(body),
+          ...(init.method === "POST" ? { body: JSON.stringify(init.body) } : {}),
           signal: controller.signal,
         });
         clearTimeout(timer);
         if (res.status >= 200 && res.status < 300) {
           return (await res.json()) as TOut;
+        }
+        if (allow404 && res.status === 404) {
+          return null;
         }
         if (res.status >= 400 && res.status < 500) {
           const text = await res.text().catch(() => "(no body)");
@@ -121,12 +158,26 @@ export function createInternalApiClient(opts: ApiClientOptions): InternalApiClie
       : new Error(`api ${path} failed after ${maxAttempts} attempts`);
   }
 
+  async function post<TIn, TOut>(path: string, body: TIn): Promise<TOut> {
+    const result = await send<TOut>(path, { method: "POST", body });
+    if (result === null) {
+      // Unreachable: post() never sets allow404, so send() either
+      // returns the parsed body or throws.
+      throw new Error(`api ${path}: unexpected null result`);
+    }
+    return result;
+  }
+
   return {
     async postAsset(input) {
-      return request<PostAssetInput, PostAssetResult>("/internal/assets", input);
+      return post<PostAssetInput, PostAssetResult>("/internal/assets", input);
     },
     async postRendition(input) {
-      return request<PostRenditionInput, PostRenditionResult>("/internal/renditions", input);
+      return post<PostRenditionInput, PostRenditionResult>("/internal/renditions", input);
+    },
+    async lookupAssetBySha256(workspaceId, sha256) {
+      const qs = new URLSearchParams({ workspace_id: workspaceId, sha256 }).toString();
+      return send<LookupAssetResult>(`/internal/assets/by-sha256?${qs}`, { method: "GET" }, true);
     },
   };
 }
