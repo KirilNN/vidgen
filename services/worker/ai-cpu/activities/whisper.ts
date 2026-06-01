@@ -468,6 +468,11 @@ export interface WhisperSegment {
   /** Mean per-token probability (0–1) or null when the binary
    *  didn't emit `p` values. */
   confidence: number | null;
+  /** Speaker label from diarisation. Always `null` on the CPU
+   *  (whisper.cpp) path — whisper.cpp doesn't diarise. The field
+   *  is declared here so the workflow can read it uniformly and
+   *  T-042's WhisperX adapter (ai-gpu) can populate it. */
+  speaker?: string | null;
   words: WhisperWord[];
 }
 
